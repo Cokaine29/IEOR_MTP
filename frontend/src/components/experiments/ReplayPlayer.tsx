@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pause, Play, RotateCcw } from 'lucide-react';
+import { QuayCrane } from './QuayCrane';
 
 /* ---------- replay file format (written by ACT_MTP webapp/export_replays.py) ---------- */
 type Seg = { p: number[][]; L: number; v0: number; v1: number; V: number };
@@ -562,37 +563,25 @@ export function TerminalMap({ r, t, prep, labels = true }: {
           );
         })}
 
-        {/* quay cranes (schematic structure, real position and timing) */}
+        {/* quay cranes (plan view to scale, real position and timing) */}
         {L.qcs.map((q, i) => {
           const s = st.qcState[i];
           const tr = trolley(r.qcs[i].jobs as CraneJob[], t);
           const waiting = tr.waiting && !s.finished;
           const col = s.finished ? '#a1a1aa' : waiting ? '#dc2626' : '#1e293b';
-          const half = 13.5, girder = 3.6;
-          const yTip = VESSEL.y0 + 2, yBack = L.loadY1 - 1.5;
           const yT = yLand + (ySea - yLand) * tr.pos;
           return (
             <g key={`q${q.id}`} pointerEvents="none">
-              {/* portal frame between the rails */}
-              <rect x={q.x - half} y={L.railSea - 1.5} width={2 * half} height={L.railLand - L.railSea + 3}
-                fill={waiting ? '#fee2e2' : '#ffffff'} fillOpacity={0.55} stroke={col} strokeWidth={waiting ? 1.1 : 0.8} />
-              <line x1={q.x - half} y1={L.railSea - 1.5} x2={q.x + half} y2={L.railLand + 1.5} stroke={col} strokeWidth={0.3} />
-              <line x1={q.x + half} y1={L.railSea - 1.5} x2={q.x - half} y2={L.railLand + 1.5} stroke={col} strokeWidth={0.3} />
-              {[L.railSea, L.railLand].flatMap((y) => [-1, 1].map((sgn) => (
-                <rect key={`${y}${sgn}`} x={q.x + sgn * half - 2} y={y - 2} width={4} height={4} fill={col} />
-              )))}
-              {/* boom over the vessel, girder and backreach over the handover lanes */}
-              <rect x={q.x - girder / 2} y={yTip} width={girder} height={yBack - yTip} fill={col} fillOpacity={0.18} stroke={col} strokeWidth={0.6} />
-              {/* trolley */}
-              <rect x={q.x - 4.5} y={yT - 3.2} width={9} height={6.4} rx={0.6} fill="#ffffff" stroke={col} strokeWidth={0.8} />
-              {tr.carrying && <rect x={q.x - 3.2} y={yT - 1.6} width={6.4} height={3.2} fill="#ea580c" />}
+              <QuayCrane uid={`${clipId}-q${q.id}`} x={q.x} railSea={L.railSea} railLand={L.railLand}
+                yTip={VESSEL.y0 + 2} yBack={L.loadY1 - 1.5} laneY0={L.loadY0} laneY1={L.loadY1}
+                trolleyY={yT} carrying={tr.carrying} state={s.finished ? 'finished' : waiting ? 'waiting' : 'working'} fine={labels} />
               {labels && (
                 <>
-                  <text x={q.x + half + 2.5} y={L.railSea + 8} fontSize={5.4} fontWeight={700} fill={col}>QC{q.id}</text>
-                  <text x={q.x + half + 2.5} y={L.railSea + 14} fontSize={3.8} fontWeight={600} fill={col}>
+                  <text x={q.x + 13.5} y={L.railSea + 8} fontSize={5.4} fontWeight={700} fill={col}>QC{q.id}</text>
+                  <text x={q.x + 13.5} y={L.railSea + 14} fontSize={3.8} fontWeight={600} fill={col}>
                     {s.finished ? 'finished' : waiting ? 'waiting for an AGV' : 'working'}
                   </text>
-                  <text x={q.x + half + 2.5} y={L.railSea + 19.5} fontSize={3.4} fill="#52525b">
+                  <text x={q.x + 13.5} y={L.railSea + 19.5} fontSize={3.4} fill="#52525b">
                     {s.done}/{s.total}, idle {Math.round(s.idle)} s
                   </text>
                 </>
