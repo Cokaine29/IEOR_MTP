@@ -379,16 +379,96 @@ function bays(jobs: CraneJob[]) {
   return out;
 }
 
-/* trolley position along the boom (0 = above the AGV lanes, 1 = over the vessel) and whether it carries a box */
-function trolley(jobs: CraneJob[], t: number): { pos: number; carrying: boolean; waiting: boolean; finished: boolean } {
+/* rows of 40 ft boxes drawn across the beam in one bay of the vessel */
+const SHIP_ROWS = 18;
+const ROW_H = (VESSEL.y1 - VESSEL.y0 - 8) / SHIP_ROWS;
+const rowY = (n: number) => VESSEL.y0 + 4 + n * ROW_H + ROW_H / 2;
+const filledRows = (present: number, cap: number) => Math.round((present / cap) * SHIP_ROWS);
+const ease = (u: number) => { const v = Math.max(0, Math.min(1, u)); return v * v * (3 - 2 * v); };
+
+/* Phases of one crane cycle, as fractions of the time from the last handover to the next "ready":
+   0 to 0.45 the trolley runs from the lane out to the vessel, 0.45 to 0.55 it moves between rows of the bay
+   (sets the load box down, picks the discharge box up), 0.55 to 1 it runs back to the lane of the next AGV. */
+const P_OUT = 0.45, P_PICK = 0.5, P_BACK = 0.55;
+
+type CraneTargets = {
+  land: number[];      // lane (y) of the AGV that takes or brings each job's container, from the recorded AGV position
+  sea: number[];       // row (y) in the vessel bay where each job's container sits (discharge) or goes (load)
+  onShip: number[];    // time the container leaves the vessel (discharge) or is set down on it (load)
+  group: number[];     // bay group of each job
+  groups: number[][];
+};
+
+/* where the trolley must go for each job: computed once per replay */
+function craneTargets(r: Replay, qi: number): CraneTargets {
+  const L = r.layout;
+  const jobs = r.qcs[qi].jobs as CraneJob[];
+  const n = jobs.length;
+  const yLand = (L.loadY0 + L.loadY1) / 2;
+  const byId = new Map(r.agvs.map((a) => [a.id, a]));
+  const land = jobs.map(([, hand, , agv]) => {
+    const a = byId.get(agv);
+    if (!a) return yLand;
+    const y = agvPose(r, a.legs, hand, agv)[1];
+    return y >= L.loadY0 && y <= L.loadY1 ? y : yLand;
+  });
+  // time each container leaves or reaches the vessel, using the same phases as the trolley
+  const start = (k: number) => (k > 0 ? jobs[k - 1][1] : 0);
+  const onShip = jobs.map(([, hand, kind], k) => {
+    if (kind === 'D') return start(k) + P_PICK * Math.max(0, jobs[k][0] - start(k));
+    const nextReady = k + 1 < n ? jobs[k + 1][0] : hand + r.qcCycle;
+    return hand + P_OUT * Math.max(0, nextReady - hand);
+  });
+  const groups = bays(jobs);
+  const group = new Array<number>(n).fill(0);
+  const sea = new Array<number>(n).fill(rowY(SHIP_ROWS / 2));
+  groups.forEach((idx, g) => {
+    const nD = idx.filter((i) => jobs[i][2] === 'D').length;
+    const cap = Math.max(nD, idx.length - nD, 1);
+    let present = nD;
+    // in the order in which containers leave and arrive on the vessel
+    [...idx].sort((x, y) => onShip[x] - onShip[y]).forEach((i) => {
+      group[i] = g;
+      if (jobs[i][2] === 'D') {
+        sea[i] = rowY(Math.min(SHIP_ROWS - 1, Math.max(0, SHIP_ROWS - filledRows(present, cap))));
+        present -= 1;
+      } else {
+        present += 1;
+        sea[i] = rowY(Math.min(SHIP_ROWS - 1, Math.max(0, SHIP_ROWS - filledRows(present, cap))));
+      }
+    });
+  });
+  return { land, sea, onShip, group, groups };
+}
+
+/* trolley position (y, m) and whether it carries a box */
+function trolley(jobs: CraneJob[], T: CraneTargets, t: number, cycle: number): { y: number; carrying: boolean; waiting: boolean; finished: boolean } {
+  const n = jobs.length;
   const k = lastIdx(jobs, t, (j) => j[1]) + 1;          // next job not yet handed over
-  if (k >= jobs.length) return { pos: 0, carrying: false, waiting: false, finished: true };
+  if (k >= n) {                                          // all handed over: a last load box still goes to the vessel
+    const last = n - 1, hand = jobs[last][1];
+    if (jobs[last][2] === 'L') {
+      const f = (t - hand) / cycle;
+      return { y: T.land[last] + (T.sea[last] - T.land[last]) * ease(f / P_OUT), carrying: f < P_OUT, waiting: false, finished: true };
+    }
+    return { y: T.land[last], carrying: false, waiting: false, finished: true };
+  }
   const [ready, , kind] = jobs[k];
-  if (t >= ready) return { pos: 0, carrying: kind === 'D', waiting: true, finished: false };
+  if (t >= ready) return { y: T.land[k], carrying: kind === 'D', waiting: true, finished: false };
   const start = k > 0 ? jobs[k - 1][1] : 0;
   const f = Math.max(0, Math.min(1, (t - start) / Math.max(ready - start, 1e-6)));
-  const carrying = f < 0.5 ? k > 0 && jobs[k - 1][2] === 'L' : kind === 'D';
-  return { pos: Math.sin(Math.PI * f), carrying, waiting: false, finished: false };
+  const prevL = k > 0 && jobs[k - 1][2] === 'L';
+  const nextD = kind === 'D';
+  const A = k > 0 ? T.land[k - 1] : T.land[k];           // lane of the last handover
+  const B = T.land[k];                                   // lane of the next handover
+  if (!prevL && !nextD) {                                // nothing to carry to or from the vessel: move to the next lane
+    return { y: A + (B - A) * ease(f), carrying: false, waiting: false, finished: false };
+  }
+  const seaA = prevL ? T.sea[k - 1] : T.sea[k];          // first row: set the load box down, or pick the discharge box up
+  const seaB = nextD ? T.sea[k] : T.sea[k - 1];          // row the trolley leaves the vessel from
+  if (f < P_OUT) return { y: A + (seaA - A) * ease(f / P_OUT), carrying: prevL, waiting: false, finished: false };
+  if (f < P_BACK) return { y: seaA + (seaB - seaA) * ease((f - P_OUT) / (P_BACK - P_OUT)), carrying: nextD && f >= P_PICK, waiting: false, finished: false };
+  return { y: seaB + (B - seaB) * ease((f - P_BACK) / (1 - P_BACK)), carrying: nextD, waiting: false, finished: false };
 }
 
 /* yard blocks, container stacks, ARMG rails and block names: they never change, so React draws them once */
@@ -429,11 +509,9 @@ export function TerminalMap({ r, t, prep, labels = true }: {
   const pad = 4;
   const zoneFill = ['#eef2f6', '#f4f4f5', '#ececee', '#fafafa', '#f4f4f5'];
   const pitch = L.qcs.length > 1 ? (L.qcs[1].x - L.qcs[0].x) / Math.max(1, Math.round((L.qcs[1].x - L.qcs[0].x) / 13.5)) : 13.7;
-  const bayX0 = L.qcs[0].x - pitch / 2;
+  const bayX0 = L.qcs[0].x;                              // the grid of bays passes through each crane
   const allBays: number[] = [];
   for (let x = bayX0 - pitch * Math.ceil(bayX0 / pitch); x < L.width + pitch; x += pitch) allBays.push(x);
-  const yLand = (L.loadY0 + L.loadY1) / 2;
-  const ySea = (VESSEL.y0 + VESSEL.y1) / 2;
   const shipMid = (L.qcs[0].x + L.qcs[L.qcs.length - 1].x) / 2;
   const hullX0 = shipMid - LOA / 2, hullX1 = shipMid + LOA / 2;
   const clipId = `clip-${r.name}`;
@@ -443,19 +521,19 @@ export function TerminalMap({ r, t, prep, labels = true }: {
   const H = Math.max(L.height, yb0 + YARD_DEPTH + 2);
   const busyBlocks = new Set(r.racks.filter(([, s0, e0]) => s0 <= t && t < e0).map(([, , , b]) => b));
 
-  // containers currently in each worked bay (5 x 5 stacks drawn)
+  // the bay each crane is working, directly under the crane (the simulator has no gantry travel along the quay,
+  // so a crane works its bays from one position): how many containers are in it now
+  const targets = useMemo(() => r.qcs.map((_, qi) => craneTargets(r, qi)), [r]);
   const worked = new Map<number, { present: number; cap: number; active: boolean }>();
   r.qcs.forEach((q, qi) => {
-    const groups = bays(q.jobs);
+    const T = targets[qi];
     const next = lastIdx(q.jobs, t, (j) => j[1]) + 1;
-    groups.forEach((idx, b) => {
-      const nD = idx.filter((i) => q.jobs[i][2] === 'D').length;
-      const nL = idx.length - nD;
-      let present = nD;
-      idx.forEach((i) => { if (q.jobs[i][1] <= t) present += q.jobs[i][2] === 'D' ? -1 : 1; });
-      const x = L.qcs[qi].x + (b - (groups.length - 1) / 2) * pitch;
-      worked.set(Math.round(x * 10), { present, cap: Math.max(nD, nL, 1), active: next < q.jobs.length && idx.includes(next) });
-    });
+    const g = next < q.jobs.length ? T.group[next] : T.group[q.jobs.length - 1];
+    const idx = T.groups[g];
+    const nD = idx.filter((i) => q.jobs[i][2] === 'D').length;
+    let present = nD;
+    idx.forEach((i) => { if (T.onShip[i] <= t) present += q.jobs[i][2] === 'D' ? -1 : 1; });
+    worked.set(Math.round(L.qcs[qi].x * 10), { present, cap: Math.max(nD, idx.length - nD, 1), active: next < q.jobs.length });
   });
 
   return (
@@ -476,8 +554,8 @@ export function TerminalMap({ r, t, prep, labels = true }: {
           {allBays.filter((x) => x > hullX0 + 26 && x < hullX1 - 40).map((x) => {
             const w = worked.get(Math.round(x * 10));
             const cells = [];
-            const rows = 18;                                   // 40 ft boxes lie fore-aft: one bay = a column of rows across the beam
-            const rh = (VESSEL.y1 - VESSEL.y0 - 8) / rows;
+            const rows = SHIP_ROWS;                            // 40 ft boxes lie fore-aft: one bay = a column of rows across the beam
+            const rh = ROW_H;
             const filled = w ? Math.round((w.present / w.cap) * rows) : rows;
             for (let n = 0; n < rows; n++) {
               const on = n >= rows - filled;                   // empty from the quay side outwards
@@ -581,15 +659,14 @@ export function TerminalMap({ r, t, prep, labels = true }: {
         {/* quay cranes (plan view to scale, real position and timing) */}
         {L.qcs.map((q, i) => {
           const s = st.qcState[i];
-          const tr = trolley(r.qcs[i].jobs as CraneJob[], t);
+          const tr = trolley(r.qcs[i].jobs as CraneJob[], targets[i], t, r.qcCycle);
           const waiting = tr.waiting && !s.finished;
           const col = s.finished ? '#a1a1aa' : waiting ? '#dc2626' : '#1e293b';
-          const yT = yLand + (ySea - yLand) * tr.pos;
           return (
             <g key={`q${q.id}`} pointerEvents="none">
               <QuayCrane uid={`${clipId}-q${q.id}`} x={q.x} railSea={L.railSea} railLand={L.railLand}
                 yTip={VESSEL.y0 + 2} yBack={L.loadY1 - 1.5} laneY0={L.loadY0} laneY1={L.loadY1}
-                trolleyY={yT} carrying={tr.carrying} state={s.finished ? 'finished' : waiting ? 'waiting' : 'working'} fine={labels} />
+                trolleyY={tr.y} carrying={tr.carrying} state={s.finished ? 'finished' : waiting ? 'waiting' : 'working'} fine={labels} />
               {labels && (
                 <>
                   <text x={q.x + 13.5} y={L.railSea + 8} fontSize={5.4} fontWeight={700} fill={col}>QC{q.id}</text>
