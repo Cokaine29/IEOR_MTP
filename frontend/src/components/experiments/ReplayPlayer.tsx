@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pause, Play, RotateCcw } from 'lucide-react';
 import { QuayCrane } from './QuayCrane';
 
@@ -391,6 +391,35 @@ function trolley(jobs: CraneJob[], t: number): { pos: number; carrying: boolean;
   return { pos: Math.sin(Math.PI * f), carrying, waiting: false, finished: false };
 }
 
+/* yard blocks, container stacks, ARMG rails and block names: they never change, so React draws them once */
+const YardStatic = memo(function YardStatic({ L, yb0 }: { L: Layout; yb0: number }) {
+  return (
+    <g pointerEvents="none">
+      {L.blocks.map((b) => {
+        const cols = 10, cw = 2.44, gap = (b.w - 2 - cols * cw) / (cols - 1);
+        const rows = 3, rl = 12.2, ry0 = yb0 + 6;
+        const stacks: React.JSX.Element[] = [];
+        for (let c = 0; c < cols; c++) for (let w = 0; w < rows; w++) {
+          const h = (b.id * 7 + c * 3 + w * 5) % 9;
+          if (h === 0) continue;                                   // a free stack
+          stacks.push(<rect key={`${c}-${w}`} x={b.x0 + 1 + c * (cw + gap)} y={ry0 + w * (rl + 1)} width={cw} height={rl}
+            fill={['#9a3412', '#115e59', '#52525b', '#854d0e', '#1e3a8a'][(c + w + b.id) % 5]} opacity={0.35 + 0.08 * (h % 5)} />);
+        }
+        return (
+          <g key={`ys${b.id}`}>
+            <rect x={b.x0} y={yb0} width={b.w} height={YARD_DEPTH} fill="#e4e4e7" stroke="#a1a1aa" strokeWidth={0.3} />
+            {stacks}
+            <line x1={b.x0 - 0.6} y1={yb0} x2={b.x0 - 0.6} y2={yb0 + YARD_DEPTH} stroke="#52525b" strokeWidth={0.35} />
+            <line x1={b.x0 + b.w + 0.6} y1={yb0} x2={b.x0 + b.w + 0.6} y2={yb0 + YARD_DEPTH} stroke="#52525b" strokeWidth={0.35} />
+            <rect x={b.x0 + 0.5} y={yb0 + YARD_DEPTH - 6.5} width={b.w - 1} height={5.5} fill="#ffffff" fillOpacity={0.85} rx={0.8} />
+            <text x={b.x0 + b.w / 2} y={yb0 + YARD_DEPTH - 2.6} fontSize={3.4} textAnchor="middle" fill="#3f3f46">Block {b.id}</text>
+          </g>
+        );
+      })}
+    </g>
+  );
+});
+
 export function TerminalMap({ r, t, prep, labels = true }: {
   r: Replay; t: number; prep: Record<number, [number, boolean][]>; labels?: boolean;
 }) {
@@ -500,25 +529,13 @@ export function TerminalMap({ r, t, prep, labels = true }: {
         ))}
         {/* yard blocks, stacks, yard cranes and transfer racks */}
         <rect x={0} y={L.height} width={L.width} height={H - L.height} fill="#f4f4f5" />
+        <YardStatic L={L} yb0={yb0} />
         {L.blocks.map((b) => {
-          const cols = 10, cw = 2.44, gap = (b.w - 2 - cols * cw) / (cols - 1);
-          const rows = 3, rl = 12.2, ry0 = yb0 + 6;
+          const rows = 3, rl = 12.2;
           const busy = busyBlocks.has(b.id);
           const yc = busy ? yb0 + 3.5 : yb0 + 6 + (rows * (rl + 1)) * 0.55;
-          const stacks: React.JSX.Element[] = [];
-          for (let c = 0; c < cols; c++) for (let w = 0; w < rows; w++) {
-            const h = (b.id * 7 + c * 3 + w * 5) % 9;
-            if (h === 0) continue;                                   // a free stack
-            stacks.push(<rect key={`${c}-${w}`} x={b.x0 + 1 + c * (cw + gap)} y={ry0 + w * (rl + 1)} width={cw} height={rl}
-              fill={['#9a3412', '#115e59', '#52525b', '#854d0e', '#1e3a8a'][(c + w + b.id) % 5]} opacity={0.35 + 0.08 * (h % 5)} />);
-          }
           return (
             <g key={`b${b.id}`} pointerEvents="none">
-              <rect x={b.x0} y={yb0} width={b.w} height={YARD_DEPTH} fill="#e4e4e7" stroke="#a1a1aa" strokeWidth={0.3} />
-              {stacks}
-              {/* ARMG rails and gantry */}
-              <line x1={b.x0 - 0.6} y1={yb0} x2={b.x0 - 0.6} y2={yb0 + YARD_DEPTH} stroke="#52525b" strokeWidth={0.35} />
-              <line x1={b.x0 + b.w + 0.6} y1={yb0} x2={b.x0 + b.w + 0.6} y2={yb0 + YARD_DEPTH} stroke="#52525b" strokeWidth={0.35} />
               <g transform={`translate(0 ${yc})`}>
                 <rect x={b.x0 - 1.6} y={-1.6} width={b.w + 3.2} height={3.2} fill={busy ? '#1d4ed8' : '#64748b'} rx={0.4} />
                 <rect x={b.x0 - 2.2} y={-2.4} width={2.2} height={4.8} fill="#1e293b" />
@@ -526,8 +543,6 @@ export function TerminalMap({ r, t, prep, labels = true }: {
                 <rect x={b.x0 + b.w / 2 - 2} y={-1.2} width={4} height={2.4} fill="#f8fafc" stroke="#1e293b" strokeWidth={0.3} />
               </g>
               {labels && <text x={b.x0 + b.w + 2.6} y={yc + 1.2} fontSize={2.6} fill={busy ? '#1d4ed8' : '#475569'}>YC</text>}
-              <rect x={b.x0 + 0.5} y={yb0 + YARD_DEPTH - 6.5} width={b.w - 1} height={5.5} fill="#ffffff" fillOpacity={0.85} rx={0.8} />
-              <text x={b.x0 + b.w / 2} y={yb0 + YARD_DEPTH - 2.6} fontSize={3.4} textAnchor="middle" fill="#3f3f46">Block {b.id}</text>
               {b.racks.map((x, k) => {
                 const on = activeRacks.has(`${b.id}-${k + 1}`);
                 return (
